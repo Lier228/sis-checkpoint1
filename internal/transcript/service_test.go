@@ -6,6 +6,7 @@ import (
 	"reflect"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -241,6 +242,80 @@ func TestTwoWorkersAndFullQueue(t *testing.T) {
 			t.Fatalf("task %d result: %+v, want %+v", task.ID, got.Result, expected)
 		}
 	}
+}
+
+func TestSubmitDuringShutdown(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		release := make(chan struct{})
+		s := newTestService(t, processorFunc(func(input TranscriptInput) (Transcript, error) {
+			<-release
+			return Calculator{}.Process(input)
+		}))
+		unblock := sync.OnceFunc(func() { close(release) })
+		defer unblock()
+
+		student := addStudent(t, s, "Student")
+		course := addCourse(t, s, "Go", 3)
+		setScore(t, s, student.ID, course.ID, 95)
+		var accepted []Task
+		for range 2 {
+			task := createTask(t, s, student.ID)
+			if err := s.SubmitTask(task.ID); err != nil {
+				t.Fatal(err)
+			}
+			synctest.Wait() // Let the worker reach the blocked calculator.
+			accepted = append(accepted, task)
+		}
+
+		// Both workers are busy. The last submission can take the waiting
+		// slot only if it reaches the service before shutdown closes the queue.
+		last := createTask(t, s, student.ID)
+		start := make(chan struct{})
+		submitted := make(chan error, 1)
+		stopped := make(chan struct{})
+		go func() {
+			<-start
+			submitted <- s.SubmitTask(last.ID)
+		}()
+		go func() {
+			<-start
+			s.Shutdown()
+			close(stopped)
+		}()
+		close(start)
+		err := <-submitted
+		synctest.Wait()
+		switch {
+		case err == nil:
+			accepted = append(accepted, last)
+		case errors.Is(err, ErrStopped):
+			task, err := s.GetTask(last.ID)
+			if err != nil || task.State != Pending || task.Result != nil {
+				t.Fatalf("rejected task: %+v, %v", task, err)
+			}
+		default:
+			t.Fatalf("submission during shutdown: %v", err)
+		}
+		select {
+		case <-stopped:
+			t.Fatal("shutdown returned while both workers were still calculating")
+		default:
+		}
+
+		unblock()
+		<-stopped
+		for _, task := range accepted {
+			got, err := s.GetTask(task.ID)
+			if err != nil || got.State != Completed || got.Result == nil || got.Result.GPA != 4 {
+				t.Fatalf("accepted task %d after shutdown: %+v, %v", task.ID, got, err)
+			}
+		}
+		late := createTask(t, s, student.ID)
+		if err := s.SubmitTask(late.ID); !errors.Is(err, ErrStopped) {
+			t.Fatalf("submission after shutdown: %v", err)
+		}
+		s.Shutdown() // Repeated shutdown must also return.
+	})
 }
 
 func TestCreateRetrieveAndProcessTask(t *testing.T) {

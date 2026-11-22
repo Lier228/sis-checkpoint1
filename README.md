@@ -12,7 +12,7 @@ Two workers calculate transcripts. The interactive menu accepts requests from mu
 - [x] `SubmitTask(id)` accepts a pending task into a buffered channel with one waiting slot and marks it as `queued`. A full queue returns `ErrQueueFull` and leaves the task pending for retry. Submitting an already queued or processed task returns `ErrInvalidState`.
 - [x] Two workers read from the same queue. A test holds both calculations open, fills the waiting slot, retries a rejected task, and checks each stored transcript.
 - [x] On exit, `Shutdown` closes the queue under the service lock. Both workers finish accepted tasks and exit before `Wait` returns. Later submissions return `ErrStopped`.
-- [ ] Test submissions racing with shutdown.
+- [x] Test submission during shutdown, completion of accepted tasks, rejection after shutdown, and repeated shutdown.
 
 ## Requirements
 
