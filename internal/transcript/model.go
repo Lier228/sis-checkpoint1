@@ -10,6 +10,8 @@ import (
 
 var (
 	ErrInvalidInput = errors.New("invalid input")
+	ErrStopped      = errors.New("worker pool has stopped")
+	ErrQueueFull    = errors.New("task queue is full")
 	ErrNotFound     = errors.New("not found")
 	ErrInvalidState = errors.New("invalid task state")
 )
@@ -68,6 +70,7 @@ type State string
 
 const (
 	Pending    State = "pending"
+	Queued     State = "queued"
 	Processing State = "processing"
 	Completed  State = "completed"
 	Failed     State = "failed"

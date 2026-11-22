@@ -1,8 +1,18 @@
 # Student Transcript
 
-A Go console application for SIS Checkpoint 1. It maintains a shared course catalog and student grades, then processes transcript tasks to calculate letter grades, credit totals, a weighted average score, and GPA on a 4.0 scale.
+A Go console application for the SIS project. It maintains a shared course catalog and student grades, then processes transcript tasks to calculate letter grades, credit totals, a weighted average score, and GPA on a 4.0 scale.
 
-All processing is synchronous. Students, tasks, and results are stored in memory and are lost when the application exits.
+Two workers calculate transcripts. The interactive menu accepts requests from multiple students while both workers process transcripts in the background. Students, tasks, and results are stored in memory and are lost when the application exits.
+
+## Checkpoint 2 progress
+
+- [x] Protect student records, the course catalog, tasks, and ID counters with a single `sync.Mutex`.
+- [x] Update task states under the service lock. Calculate GPA outside the lock so other callers can read task status. Store the result and final state together.
+- [x] Test concurrent grade updates, unique task IDs, and two callers attempting to process the same task. These tests pass with `go test -race ./...`.
+- [x] `SubmitTask(id)` accepts a pending task into a buffered channel with one waiting slot and marks it as `queued`. A full queue returns `ErrQueueFull` and leaves the task pending for retry. Submitting an already queued or processed task returns `ErrInvalidState`.
+- [x] Two workers read from the same queue. A test holds both calculations open, fills the waiting slot, retries a rejected task, and checks each stored transcript.
+- [x] On exit, `Shutdown` closes the queue under the service lock. Both workers finish accepted tasks and exit before `Wait` returns. Later submissions return `ErrStopped`.
+- [ ] Test submissions racing with shutdown.
 
 ## Requirements
 
@@ -30,14 +40,15 @@ The console menu is in Russian:
 | 1 | Add a student |
 | 2 | List students and their grades |
 | 3 | Assign or correct a grade |
-| 4 | Generate a transcript |
+| 4 | Request a transcript |
 | 5 | Create a course in the shared catalog |
 | 6 | List available courses |
+| 7 | View request statuses and completed transcripts |
 | 0 | Exit |
 
 Create courses once using option 5, providing a name and credit count. Add a student, then use option 3 to select the student and an existing course by its displayed ID and enter a score. Invalid student or course selections redisplay the corresponding list; enter 0 to cancel selection. Enter 999 to cancel score entry. Grading never creates courses or asks for a course name or credits. Selecting an already assigned course updates that student's score.
 
-Use option 4 to select a student from the displayed list and calculate, store, and display the transcript immediately. Task creation and processing happen automatically; no task ID or confirmation is required.
+Use option 4 to select a student and request a transcript. The menu returns as soon as the request is accepted. If the queue is full, try option 4 again later. Option 7 lists requests in submission order with the student name, current status, and full transcript or error when available. Open it again to refresh.
 
 ## Input Rules
 
@@ -81,11 +92,13 @@ For example, scores of 95 in a 5-credit course and 85 in a 3-credit course produ
 In this project, a task is one transcript calculation. Each task has a unique ID, an input snapshot, a state, and a stored result. These are required by the [Checkpoint 1 specification](https://github.com/salikhP/GOLANG-FALL-2026-KBTU/blob/main/sis/SIS_CP1_SPECIFICATION.md).
 
 ```text
-pending -> processing -> completed
-                      -> failed
+pending -> queued -> processing -> completed
+                                -> failed
 ```
 
-Only pending tasks may be processed. Successful processing stores the transcript; a calculator error stores the failure message. Reprocessing an active or finished task is rejected. Generating again creates a new task using current grades, preserving earlier results.
+`SubmitTask` returns as soon as the queue accepts the task. Each worker takes one ID, marks the task as processing, calculates the transcript outside the lock, and saves the result under that ID. The interactive menu creates and submits each request in one operation. A rejected request leaves no entry in the menu history. The demo uses `ProcessTask` to wait for each result.
+
+Successful processing stores the transcript; a calculator error stores the failure message. Reprocessing an active or finished task is rejected. Generating again creates a new task using current grades, preserving earlier results.
 
 ## Project Structure
 
@@ -105,7 +118,7 @@ go.mod
 README.md
 ```
 
-The console handles input and output. `Service.GenerateTranscript` owns the complete generation operation, including task creation and processing. The console does not manage task states.
+The console handles input and output. The service owns the request history and task states.
 
 `Service` stores students, catalog courses, and tasks in separate maps. A `Course` contains its ID, name, and credits. A student's `Enrollment` contains only the course ID and that student's score. Task inputs resolve these references into independent snapshots. The service uses the `Processor` interface for calculation, implemented by `Calculator`. Returned slices are copied to prevent callers from modifying stored records.
 
@@ -116,6 +129,7 @@ gofmt -l .
 go build ./...
 go vet ./...
 go test ./...
+go test -race ./...
 ```
 
 `gofmt -l .` should produce no output. Tests cover task creation, invalid input, retrieval, missing IDs, processing, result correctness, task states, invalid operations, and multiple independent tasks. Additional tests check catalog duplicates, invalid course selection, score corrections, and independent grades for a shared course. Table-driven tests check grade boundaries and validation rules.

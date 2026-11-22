@@ -17,6 +17,7 @@ func run(args []string, input io.Reader, output io.Writer) error {
 	if err != nil {
 		return err
 	}
+	defer service.Shutdown()
 	if len(args) == 1 && args[0] == "--demo" {
 		return demo(service, output)
 	}
@@ -24,10 +25,10 @@ func run(args []string, input io.Reader, output io.Writer) error {
 		return fmt.Errorf("запуск: go run ./cmd/sis [--demo]")
 	}
 	ui := console{scanner: bufio.NewScanner(input), out: output, service: service}
-	fmt.Fprintln(output, "Студенческие транскрипты — Checkpoint 1")
+	fmt.Fprintln(output, "Студенческие транскрипты — Checkpoint 2")
 	fmt.Fprintln(output, "Данные хранятся в памяти и исчезнут после выхода.")
 	for {
-		fmt.Fprintln(output, "\n1. Добавить студента\n2. Список студентов\n3. Выставить или исправить оценку\n4. Сформировать транскрипт\n5. Создать дисциплину\n6. Список дисциплин\n0. Выход")
+		fmt.Fprintln(output, "\n1. Добавить студента\n2. Список студентов\n3. Выставить или исправить оценку\n4. Заказать транскрипт\n5. Создать дисциплину\n6. Список дисциплин\n7. Посмотреть транскрипты\n0. Выход")
 		choice, err := ui.read("Выберите действие: ")
 		if errors.Is(err, io.EOF) || (err == nil && choice == "0") {
 			return nil
@@ -107,17 +108,49 @@ func (c *console) execute(choice string) error {
 		if err != nil || !selected {
 			return err
 		}
-		result, err := c.service.GenerateTranscript(student.ID)
+		err = c.service.RequestTranscript(student.ID)
+		if errors.Is(err, transcript.ErrQueueFull) {
+			fmt.Fprintln(c.out, "Очередь заполнена. Повторите заказ позже.")
+			return nil
+		}
 		if err != nil {
 			return err
 		}
-		return printTranscript(c.out, result)
+		fmt.Fprintf(c.out, "Заявка принята: %s. Статус и результат — в пункте 7.\n", student.Name)
 	case "5":
 		return c.addCourse()
 	case "6":
 		c.printCourses()
+	case "7":
+		return c.showTranscripts()
 	default:
-		return fmt.Errorf("выберите пункт от 0 до 6")
+		return fmt.Errorf("выберите пункт от 0 до 7")
+	}
+	return nil
+}
+
+func (c *console) showTranscripts() error {
+	tasks := c.service.ListTasks()
+	if len(tasks) == 0 {
+		fmt.Fprintln(c.out, "Заявок на транскрипты пока нет.")
+	}
+	for _, task := range tasks {
+		fmt.Fprintf(c.out, "Заявка #%d — %s: ", task.ID, task.Input.Name)
+		switch task.State {
+		case transcript.Pending:
+			fmt.Fprintln(c.out, "ожидает отправки")
+		case transcript.Queued:
+			fmt.Fprintln(c.out, "в очереди")
+		case transcript.Processing:
+			fmt.Fprintln(c.out, "идёт расчёт")
+		case transcript.Failed:
+			fmt.Fprintln(c.out, "ошибка расчёта:", task.Failure)
+		case transcript.Completed:
+			fmt.Fprintln(c.out, "готово")
+			if err := printTranscript(c.out, *task.Result); err != nil {
+				return err
+			}
+		}
 	}
 	return nil
 }

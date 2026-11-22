@@ -4,7 +4,9 @@ import (
 	"errors"
 	"math"
 	"reflect"
+	"sync"
 	"testing"
+	"time"
 )
 
 func newTestService(t *testing.T, processor Processor) *Service {
@@ -13,6 +15,7 @@ func newTestService(t *testing.T, processor Processor) *Service {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(s.Shutdown)
 	return s
 }
 
@@ -158,8 +161,84 @@ func TestMissingIDs(t *testing.T) {
 		if _, err := s.GetTask(id); !errors.Is(err, ErrNotFound) {
 			t.Errorf("GetTask(%d): %v", id, err)
 		}
+		if err := s.SubmitTask(id); !errors.Is(err, ErrNotFound) {
+			t.Errorf("SubmitTask(%d): %v", id, err)
+		}
 		if _, err := s.ProcessTask(id); !errors.Is(err, ErrNotFound) {
 			t.Errorf("ProcessTask(%d): %v", id, err)
+		}
+	}
+}
+
+func TestTwoWorkersAndFullQueue(t *testing.T) {
+	started := make(chan struct{}, 4)
+	release := make(chan struct{})
+	s := newTestService(t, processorFunc(func(input TranscriptInput) (Transcript, error) {
+		started <- struct{}{}
+		<-release
+		return Calculator{}.Process(input)
+	}))
+	unblock := sync.OnceFunc(func() { close(release) })
+	defer unblock()
+
+	course := addCourse(t, s, "Go", 3)
+	var tasks []Task
+	for _, score := range []int{95, 80, 70, 50} {
+		student := addStudent(t, s, "Student")
+		setScore(t, s, student.ID, course.ID, score)
+		tasks = append(tasks, createTask(t, s, student.ID))
+	}
+	waitForStart := func() {
+		t.Helper()
+		select {
+		case <-started:
+		case <-time.After(3 * time.Second):
+			t.Fatal("worker did not start a calculation")
+		}
+	}
+
+	// Both workers must enter the calculator before either can finish.
+	for _, task := range tasks[:2] {
+		if err := s.SubmitTask(task.ID); err != nil {
+			t.Fatal(err)
+		}
+		waitForStart()
+		if got, err := s.GetTask(task.ID); err != nil || got.State != Processing {
+			t.Fatalf("active task: %s, %v", got.State, err)
+		}
+	}
+	queued, pending := tasks[2].ID, tasks[3].ID
+	if err := s.SubmitTask(queued); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := s.GetTask(queued); err != nil || got.State != Queued {
+		t.Fatalf("queued task: %s, %v", got.State, err)
+	}
+	if err := s.SubmitTask(queued); !errors.Is(err, ErrInvalidState) {
+		t.Fatalf("duplicate submission: %v", err)
+	}
+	if err := s.SubmitTask(pending); !errors.Is(err, ErrQueueFull) {
+		t.Fatalf("full queue: %v", err)
+	}
+	if got, err := s.GetTask(pending); err != nil || got.State != Pending {
+		t.Fatalf("rejected task: %s, %v", got.State, err)
+	}
+
+	release <- struct{}{}
+	waitForStart()
+	if err := s.SubmitTask(pending); err != nil {
+		t.Fatalf("retry: %v", err)
+	}
+	unblock()
+	s.Shutdown()
+	for _, task := range tasks {
+		got, err := s.GetTask(task.ID)
+		if err != nil || got.State != Completed || got.Result == nil {
+			t.Fatalf("task %d: %s, %v", task.ID, got.State, err)
+		}
+		expected, err := (Calculator{}).Process(task.Input)
+		if err != nil || !reflect.DeepEqual(*got.Result, expected) {
+			t.Fatalf("task %d result: %+v, want %+v", task.ID, got.Result, expected)
 		}
 	}
 }
@@ -184,6 +263,9 @@ func TestCreateRetrieveAndProcessTask(t *testing.T) {
 	}
 	if math.Abs(completed.Result.GPA-3.74875) > 1e-12 || completed.Result.TotalCredits != 8 || completed.Result.Rows[0].Course != goCourse {
 		t.Fatalf("result: %+v", completed.Result)
+	}
+	if err := s.SubmitTask(created.ID); !errors.Is(err, ErrInvalidState) {
+		t.Fatalf("submit completed task: %v", err)
 	}
 	if _, err := s.ProcessTask(created.ID); !errors.Is(err, ErrInvalidState) {
 		t.Fatalf("repeat error: %v", err)
@@ -345,6 +427,122 @@ func TestCreditOverflowDoesNotAttachCourse(t *testing.T) {
 func TestNilProcessor(t *testing.T) {
 	if _, err := NewService(nil); !errors.Is(err, ErrInvalidInput) {
 		t.Fatalf("nil processor: %v", err)
+	}
+}
+
+// Hold the calculator open while another caller reads and tries to claim the same task.
+func TestProcessTaskConcurrentClaim(t *testing.T) {
+	entered := make(chan struct{}, 2)
+	release := make(chan struct{})
+	s := newTestService(t, processorFunc(func(input TranscriptInput) (Transcript, error) {
+		entered <- struct{}{}
+		<-release
+		return (Calculator{}).Process(input)
+	}))
+	student := addStudent(t, s, "Student")
+	course := addCourse(t, s, "OS", 5)
+	setScore(t, s, student.ID, course.ID, 95)
+	id := createTask(t, s, student.ID).ID
+
+	done := make(chan error, 2)
+	process := func() {
+		_, err := s.ProcessTask(id)
+		done <- err
+	}
+	go process()
+	<-entered
+	active, err := s.GetTask(id)
+	if err != nil || active.State != Processing || active.Result != nil {
+		t.Errorf("during calculation: %+v, %v", active, err)
+	}
+	go process()
+	select {
+	case err := <-done:
+		if !errors.Is(err, ErrInvalidState) {
+			t.Errorf("second claim: %v", err)
+		}
+	case <-entered:
+		close(release)
+		<-done
+		<-done
+		t.Fatal("both callers reached the calculator")
+	}
+	close(release)
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	final, err := s.GetTask(id)
+	if err != nil || final.State != Completed || final.Result == nil || final.Result.GPA != 4 {
+		t.Fatalf("after calculation: %+v, %v", final, err)
+	}
+}
+
+func TestConcurrentScoresForOneStudent(t *testing.T) {
+	s := newTestService(t, Calculator{})
+	student := addStudent(t, s, "Student")
+	os := addCourse(t, s, "OS", 5)
+	mathCourse := addCourse(t, s, "Math", 3)
+	want := map[uint64]int{os.ID: 95, mathCourse.ID: 80}
+	start := make(chan struct{})
+	done := make(chan error, len(want))
+	for courseID, score := range want {
+		go func() {
+			<-start
+			done <- s.SetScore(student.ID, courseID, score)
+		}()
+	}
+	close(start)
+	for range len(want) {
+		if err := <-done; err != nil {
+			t.Error(err)
+		}
+	}
+	got, err := s.GetStudent(student.ID)
+	if err != nil || len(got.Enrollments) != len(want) {
+		t.Fatalf("enrollments: %+v, %v", got, err)
+	}
+	for _, enrollment := range got.Enrollments {
+		if score, ok := want[enrollment.CourseID]; !ok || score != enrollment.Score {
+			t.Fatalf("unexpected enrollment: %+v", enrollment)
+		}
+		delete(want, enrollment.CourseID)
+	}
+}
+
+func TestConcurrentCreateTasks(t *testing.T) {
+	s := newTestService(t, Calculator{})
+	course := addCourse(t, s, "OS", 5)
+	const count = 24
+	type creation struct {
+		studentID uint64
+		task      Task
+		score     int
+		err       error
+	}
+	start := make(chan struct{})
+	created := make(chan creation, count)
+	for score := range count {
+		student := addStudent(t, s, "Student")
+		setScore(t, s, student.ID, course.ID, score)
+		go func() {
+			<-start
+			task, err := s.CreateTask(student.ID)
+			created <- creation{student.ID, task, score, err}
+		}()
+	}
+	close(start)
+	seen := make(map[uint64]bool)
+	for range count {
+		got := <-created
+		id := got.task.ID
+		if got.err != nil || id == 0 || seen[id] {
+			t.Fatalf("unexpected task ID %d or error: %v", id, got.err)
+		}
+		seen[id] = true
+		stored, err := s.GetTask(id)
+		if err != nil || stored.State != Pending || stored.Input.ID != got.studentID || len(stored.Input.Courses) != 1 || stored.Input.Courses[0].Score != got.score {
+			t.Fatalf("task %d: %+v, %v", id, stored, err)
+		}
 	}
 }
 

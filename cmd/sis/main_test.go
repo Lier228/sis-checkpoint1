@@ -7,6 +7,7 @@ import (
 	"io"
 	"strings"
 	"testing"
+	"testing/synctest"
 
 	"sis-checkpoint1/internal/transcript"
 )
@@ -32,16 +33,10 @@ func TestInteractiveWorkflow(t *testing.T) {
 		"3", "1", "1", "101", "95",
 		"3", "1", "2", "85",
 
-		// GenerateTranscript
-		"2", "4", "1",
-		// Check 999
-		"3", "1", "1", "999",
-		// Check 95
-		"4", "1",
-		// Check reassigning the grade
-		"3", "1", "1", "80",
-		// Last transcript
-		"4", "1",
+		"7", "2", "4", "1",
+		"3", "1", "1", "999", "2",
+		"3", "1", "1", "80", "2",
+		"7",
 		"0",
 	}, "\n")
 
@@ -59,25 +54,17 @@ func TestInteractiveWorkflow(t *testing.T) {
 		"Повторите ввод",
 		"дисциплин: 2",
 		"Список студентов:\n#1 Аружан\nID студента (0 — отмена): ",
-		"GPA: 3.75 / 4.00",
-		"GPA: 3.12 / 4.00",
+		"Заявок на транскрипты пока нет.",
+		"Заявка принята: Аружан",
+		"Заявка #1 — Аружан:",
+		"Go: кредиты=5, оценка=80",
 	} {
 		if !strings.Contains(output, want) {
 			t.Errorf("workflow missing %q:\n%s", want, output)
 		}
 	}
-	if strings.Count(output, "GPA:") != 3 {
-		t.Errorf("expected 3 transcripts:\n%s", output)
-	}
-
-	// After 999 gpa shouldn't change
-	if strings.Count(output, "GPA: 3.75 / 4.00") != 2 {
-		t.Errorf("cancellation changed GPA:\n%s", output)
-	}
-
-	// Check GPA after reassigning grade
-	if strings.Count(output, "GPA: 3.12 / 4.00") != 1 {
-		t.Errorf("score update failed:\n%s", output)
+	if strings.Count(output, "Go: кредиты=5, оценка=95") != 2 {
+		t.Errorf("cancellation changed the stored grade:\n%s", output)
 	}
 
 	// 999 wouldn't save
@@ -102,12 +89,80 @@ func TestInteractiveWorkflow(t *testing.T) {
 	}
 }
 
+type pausedCalculator struct{ release chan struct{} }
+
+func (p pausedCalculator) Process(input transcript.TranscriptInput) (transcript.Transcript, error) {
+	<-p.release
+	if input.Name == "Dias" {
+		return transcript.Transcript{}, errors.New("test failure")
+	}
+	return transcript.Calculator{}.Process(input)
+}
+
+func TestMenuAcceptsOrdersWhileWorkersAreBusy(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		release := make(chan struct{})
+		service, err := transcript.NewService(pausedCalculator{release})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(service.Shutdown)
+		t.Cleanup(func() { close(release) })
+		course, err := service.AddCourse("Go", 5)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, name := range []string{"Aruzhan", "Dias"} {
+			student, err := service.AddStudent(name)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := service.SetScore(student.ID, course.ID, 95); err != nil {
+				t.Fatal(err)
+			}
+		}
+		var out bytes.Buffer
+		c := console{service: service, out: &out, scanner: bufio.NewScanner(strings.NewReader("1\n2\n1\n2\n"))}
+		for range 4 {
+			if err := c.execute("4"); err != nil {
+				t.Fatal(err)
+			}
+			synctest.Wait()
+		}
+		if strings.Count(out.String(), "Заявка принята") != 3 || !strings.Contains(out.String(), "Очередь заполнена") {
+			t.Fatalf("unexpected order acknowledgements:\n%s", out.String())
+		}
+		checkList := func(want ...string) {
+			t.Helper()
+			out.Reset()
+			if err := c.execute("7"); err != nil {
+				t.Fatal(err)
+			}
+			if strings.Count(out.String(), "Заявка #") != 3 {
+				t.Fatalf("unexpected order history:\n%s", out.String())
+			}
+			for _, line := range want {
+				if !strings.Contains(out.String(), line) {
+					t.Fatalf("missing %q:\n%s", line, out.String())
+				}
+			}
+		}
+		checkList("#1 — Aruzhan: идёт расчёт", "#2 — Dias: идёт расчёт", "#3 — Aruzhan: в очереди")
+		for range 3 {
+			release <- struct{}{}
+		}
+		synctest.Wait()
+		checkList("#1 — Aruzhan: готово", "#2 — Dias: ошибка расчёта: test failure", "#3 — Aruzhan: готово", "GPA: 4.00 / 4.00")
+	})
+}
+
 func gradingConsole(t *testing.T, input string) (*console, *bytes.Buffer) {
 	t.Helper()
 	service, err := transcript.NewService(transcript.Calculator{})
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(service.Shutdown)
 	if _, err := service.AddStudent("Student"); err != nil {
 		t.Fatal(err)
 	}
