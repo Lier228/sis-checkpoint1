@@ -2,16 +2,16 @@
 
 A Go console application for the SIS project. It maintains a shared course catalog and student grades, then processes transcript tasks to calculate letter grades, credit totals, a weighted average score, and GPA on a 4.0 scale.
 
-Two workers calculate transcripts. The interactive menu accepts requests from multiple students while both workers process transcripts in the background. Students, tasks, and results are stored in memory and are lost when the application exits.
+Twelve workers calculate transcripts. The interactive menu accepts requests from multiple students while workers process transcripts in the background. Students, tasks, and results are stored in memory and are lost when the application exits.
 
 ## Checkpoint 2 progress
 
 - [x] Protect student records, the course catalog, tasks, and ID counters with a single `sync.Mutex`.
 - [x] Update task states under the service lock. Calculate GPA outside the lock so other callers can read task status. Store the result and final state together.
 - [x] Test concurrent grade updates, unique task IDs, and two callers attempting to process the same task. These tests pass with `go test -race ./...`.
-- [x] `SubmitTask(id)` accepts a pending task into a buffered channel with one waiting slot and marks it as `queued`. A full queue returns `ErrQueueFull` and leaves the task pending for retry. Submitting an already queued or processed task returns `ErrInvalidState`.
-- [x] Two workers read from the same queue. A test holds both calculations open, fills the waiting slot, retries a rejected task, and checks each stored transcript.
-- [x] On exit, `Shutdown` closes the queue under the service lock. Both workers finish accepted tasks and exit before `Wait` returns. Later submissions return `ErrStopped`.
+- [x] `SubmitTask(id)` accepts a pending task into a buffered channel with six waiting slots and marks it as `queued`. A full queue returns `ErrQueueFull` and leaves the task pending for retry. Submitting an already queued or processed task returns `ErrInvalidState`.
+- [x] Twelve workers read from the same queue. A test holds all twelve calculations open, fills all six waiting slots, retries a rejected task, and checks each stored transcript.
+- [x] On exit, `Shutdown` closes the queue under the service lock. All workers finish accepted tasks and exit before `Wait` returns. Later submissions return `ErrStopped`.
 - [x] Test submission during shutdown, completion of accepted tasks, rejection after shutdown, and repeated shutdown.
 
 ## Requirements

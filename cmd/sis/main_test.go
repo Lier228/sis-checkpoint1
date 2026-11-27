@@ -122,14 +122,14 @@ func TestMenuAcceptsOrdersWhileWorkersAreBusy(t *testing.T) {
 			}
 		}
 		var out bytes.Buffer
-		c := console{service: service, out: &out, scanner: bufio.NewScanner(strings.NewReader("1\n2\n1\n2\n"))}
-		for range 4 {
+		c := console{service: service, out: &out, scanner: bufio.NewScanner(strings.NewReader(strings.Repeat("1\n2\n", 9) + "1\n"))}
+		for range 19 {
 			if err := c.execute("4"); err != nil {
 				t.Fatal(err)
 			}
 			synctest.Wait()
 		}
-		if strings.Count(out.String(), "Заявка принята") != 3 || !strings.Contains(out.String(), "Очередь заполнена") {
+		if strings.Count(out.String(), "Заявка принята") != 18 || strings.Count(out.String(), "Очередь заполнена") != 1 {
 			t.Fatalf("unexpected order acknowledgements:\n%s", out.String())
 		}
 		checkList := func(want ...string) {
@@ -138,7 +138,7 @@ func TestMenuAcceptsOrdersWhileWorkersAreBusy(t *testing.T) {
 			if err := c.execute("7"); err != nil {
 				t.Fatal(err)
 			}
-			if strings.Count(out.String(), "Заявка #") != 3 {
+			if strings.Count(out.String(), "Заявка #") != 18 {
 				t.Fatalf("unexpected order history:\n%s", out.String())
 			}
 			for _, line := range want {
@@ -147,12 +147,12 @@ func TestMenuAcceptsOrdersWhileWorkersAreBusy(t *testing.T) {
 				}
 			}
 		}
-		checkList("#1 — Aruzhan: идёт расчёт", "#2 — Dias: идёт расчёт", "#3 — Aruzhan: в очереди")
-		for range 3 {
+		checkList("#1 — Aruzhan: идёт расчёт", "#2 — Dias: идёт расчёт", "#13 — Aruzhan: в очереди")
+		for range 18 {
 			release <- struct{}{}
 		}
 		synctest.Wait()
-		checkList("#1 — Aruzhan: готово", "#2 — Dias: ошибка расчёта: test failure", "#3 — Aruzhan: готово", "GPA: 4.00 / 4.00")
+		checkList("#1 — Aruzhan: готово", "#2 — Dias: ошибка расчёта: test failure", "#13 — Aruzhan: готово", "GPA: 4.00 / 4.00")
 	})
 }
 

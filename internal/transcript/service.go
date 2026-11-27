@@ -39,10 +39,10 @@ func NewService(processor Processor) (*Service, error) {
 	}
 	s := &Service{
 		students: make(map[uint64]Student), courses: make(map[uint64]Course), tasks: make(map[uint64]Task),
-		queue:         make(chan queuedTask, 1),
+		queue:         make(chan queuedTask, 6),
 		nextStudentID: 1, nextCourseID: 1, nextTaskID: 1, processor: processor,
 	}
-	for range 2 {
+	for range 12 {
 		s.workers.Go(s.worker)
 	}
 	return s, nil

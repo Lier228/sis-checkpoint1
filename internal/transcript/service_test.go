@@ -171,8 +171,8 @@ func TestMissingIDs(t *testing.T) {
 	}
 }
 
-func TestTwoWorkersAndFullQueue(t *testing.T) {
-	started := make(chan struct{}, 4)
+func TestWorkersAndFullQueue(t *testing.T) {
+	started := make(chan struct{}, 19)
 	release := make(chan struct{})
 	s := newTestService(t, processorFunc(func(input TranscriptInput) (Transcript, error) {
 		started <- struct{}{}
@@ -184,7 +184,7 @@ func TestTwoWorkersAndFullQueue(t *testing.T) {
 
 	course := addCourse(t, s, "Go", 3)
 	var tasks []Task
-	for _, score := range []int{95, 80, 70, 50} {
+	for score := range 19 {
 		student := addStudent(t, s, "Student")
 		setScore(t, s, student.ID, course.ID, score)
 		tasks = append(tasks, createTask(t, s, student.ID))
@@ -198,8 +198,8 @@ func TestTwoWorkersAndFullQueue(t *testing.T) {
 		}
 	}
 
-	// Both workers must enter the calculator before either can finish.
-	for _, task := range tasks[:2] {
+	// All workers must enter the calculator before any can finish.
+	for _, task := range tasks[:12] {
 		if err := s.SubmitTask(task.ID); err != nil {
 			t.Fatal(err)
 		}
@@ -208,9 +208,11 @@ func TestTwoWorkersAndFullQueue(t *testing.T) {
 			t.Fatalf("active task: %s, %v", got.State, err)
 		}
 	}
-	queued, pending := tasks[2].ID, tasks[3].ID
-	if err := s.SubmitTask(queued); err != nil {
-		t.Fatal(err)
+	queued, pending := tasks[12].ID, tasks[18].ID
+	for _, task := range tasks[12:18] {
+		if err := s.SubmitTask(task.ID); err != nil {
+			t.Fatal(err)
+		}
 	}
 	if got, err := s.GetTask(queued); err != nil || got.State != Queued {
 		t.Fatalf("queued task: %s, %v", got.State, err)
@@ -258,7 +260,7 @@ func TestSubmitDuringShutdown(t *testing.T) {
 		course := addCourse(t, s, "Go", 3)
 		setScore(t, s, student.ID, course.ID, 95)
 		var accepted []Task
-		for range 2 {
+		for range 12 {
 			task := createTask(t, s, student.ID)
 			if err := s.SubmitTask(task.ID); err != nil {
 				t.Fatal(err)
@@ -267,7 +269,7 @@ func TestSubmitDuringShutdown(t *testing.T) {
 			accepted = append(accepted, task)
 		}
 
-		// Both workers are busy. The last submission can take the waiting
+		// All workers are busy. The last submission can take a waiting
 		// slot only if it reaches the service before shutdown closes the queue.
 		last := createTask(t, s, student.ID)
 		start := make(chan struct{})
@@ -298,7 +300,7 @@ func TestSubmitDuringShutdown(t *testing.T) {
 		}
 		select {
 		case <-stopped:
-			t.Fatal("shutdown returned while both workers were still calculating")
+			t.Fatal("shutdown returned while workers were still calculating")
 		default:
 		}
 

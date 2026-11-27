@@ -3,7 +3,6 @@ package main
 import (
 	"fmt"
 	"io"
-
 	"sis-checkpoint1/internal/transcript"
 )
 
